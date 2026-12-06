@@ -1,596 +1,584 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
-import 'package:receive_sharing_intent/receive_sharing_intent.dart';
-import 'package:background_downloader/background_downloader.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  await FileDownloader().configure(globalConfig: [
-    (Config.requestTimeout, const Duration(minutes: 5)),
-  ]);
-  runApp(const DownloaderApp());
+  runApp(const NazelApp());
 }
 
-class DownloaderApp extends StatelessWidget {
-  const DownloaderApp({super.key});
-
+class NazelApp extends StatelessWidget {
+  const NazelApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'Media Downloader',
-        theme: ThemeData(colorSchemeSeed: Colors.blueGrey, useMaterial3: true),
-        home: const HomePage(),
+        title: 'Nazel',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
+        darkTheme: ThemeData(
+            colorSchemeSeed: Colors.teal,
+            brightness: Brightness.dark,
+            useMaterial3: true),
+        home: const Shell(),
       );
 }
 
-class HomePage extends StatefulWidget {
-  const HomePage({super.key});
-
-  @override
-  State<HomePage> createState() => _HomePageState();
+/// One finished or running download shown on the Downloads tab.
+class DlItem {
+  DlItem(this.name, this.mime);
+  final String name;
+  final String mime;
+  double? progress = 0;
+  String state = 'Starting...';
+  String? path; // public path (or app path if copy failed)
+  bool inDownloads = false;
+  bool done = false;
+  bool failed = false;
 }
 
-class _HomePageState extends State<HomePage> {
-  // Override at build time with: --dart-define=API_BASE_URL=https://api.example.com
-  static const String api = String.fromEnvironment(
-    'API_BASE_URL',
-    defaultValue: 'http://10.0.2.2:8000',
-  );
+/// A downloadable thing: a direct URL or a YouTube stream.
+class Choice {
+  Choice(this.label, this.filename, this.mime,
+      {this.url, this.ytStream, this.headers});
+  final String label;
+  final String filename;
+  final String mime;
+  final String? url;
+  final StreamInfo? ytStream;
+  final Map<String, String>? headers;
+}
 
-  final input = TextEditingController();
-  final batchInput = TextEditingController();
+String mimeFor(String filename) {
+  final ext = filename.contains('.') ? filename.split('.').last.toLowerCase() : '';
+  const m = {
+    'mp4': 'video/mp4',
+    'm4v': 'video/x-m4v',
+    'webm': 'video/webm',
+    'mkv': 'video/x-matroska',
+    'mov': 'video/quicktime',
+    'm4a': 'audio/mp4',
+    'mp3': 'audio/mpeg',
+    'opus': 'audio/opus',
+    'ogg': 'audio/ogg',
+    'wav': 'audio/wav',
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'png': 'image/png',
+  };
+  return m[ext] ?? 'application/octet-stream';
+}
 
-  StreamSubscription<List<SharedMediaFile>>? _shareSub;
-  StreamSubscription<TaskUpdate>? _downloadSub;
+String safeName(String s) {
+  var t = s.replaceAll(RegExp(r'[\\/:*?"<>|\r\n]'), '_').trim();
+  if (t.isEmpty) t = 'media';
+  return t.length > 80 ? t.substring(0, 80) : t;
+}
 
-  Map<String, dynamic>? media;
-  List<Map<String, dynamic>> batchResults = [];
-  String selectedFormat = 'best';
-  String status = 'Paste a URL or use Android Share from another app.';
-  bool audioOnly = false;
-  bool busy = false;
-  bool queueing = false;
-  double? downloadProgress;
-
-  // Set when a finished download has been published where the user can find it.
-  String? savedPath;
-  String? savedName;
-  String? savedMime;
-  bool savedInDownloads = false;
-
+class Shell extends StatefulWidget {
+  const Shell({super.key});
   @override
-  void initState() {
-    super.initState();
-    _shareSub = ReceiveSharingIntent.instance.getMediaStream().listen(
-      _handleSharedItems,
-      onError: (_) {},
-    );
-    ReceiveSharingIntent.instance.getInitialMedia().then(
-      _handleSharedItems,
-      onError: (_) {},
-    );
-    _downloadSub = FileDownloader().updates.listen((update) {
-      if (!mounted) return;
-      if (update is TaskProgressUpdate) {
-        setState(() {
-          downloadProgress = update.progress >= 0 ? update.progress : null;
-        });
-      } else if (update is TaskStatusUpdate) {
-        var justCompleted = false;
-        setState(() {
-          switch (update.status) {
-            case TaskStatus.enqueued:
-              status = 'Download queued.';
-              downloadProgress = 0;
-              break;
-            case TaskStatus.running:
-              status = 'Downloading in background…';
-              break;
-            case TaskStatus.complete:
-              downloadProgress = 1.0;
-              status = 'Download complete: ${update.task.filename}';
-              justCompleted = true;
-              break;
-            case TaskStatus.failed:
-              downloadProgress = null;
-              status = 'Download failed: ${update.exception?.description ?? 'Unknown error'}';
-              break;
-            case TaskStatus.canceled:
-              downloadProgress = null;
-              status = 'Download canceled.';
-              break;
-            case TaskStatus.paused:
-              status = 'Download paused.';
-              break;
-            default:
-              break;
-          }
-        });
-        if (justCompleted && update.task is DownloadTask) {
-          unawaited(_publishToDownloads(update.task as DownloadTask));
-        }
-      }
-    });
-  }
+  State<Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<Shell> {
+  int tab = 0;
+  final items = <DlItem>[];
+  final yt = YoutubeExplode();
 
   @override
   void dispose() {
-    _shareSub?.cancel();
-    _downloadSub?.cancel();
-    input.dispose();
-    batchInput.dispose();
+    yt.close();
     super.dispose();
   }
 
-  void _handleSharedItems(List<SharedMediaFile> items) {
-    if (items.isEmpty || !mounted) return;
-    final urlRegex = RegExp(r'https?://[^\s<>"]+');
-    final extracted = <String>{};
-    for (final item in items) {
-      for (final match in urlRegex.allMatches(item.path)) {
-        final url = match.group(0);
-        if (url != null && url.isNotEmpty) {
-          extracted.add(url);
-        }
-      }
-    }
-
-    if (extracted.isEmpty) {
-      setState(() {
-        status = 'Shared content does not contain a valid http/https link.';
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No valid link found in shared content.')),
-      );
-      return;
-    }
-
-    final urls = extracted.toList();
-    setState(() {
-      if (urls.length == 1) {
-        input.text = urls.first;
-        status = 'Link received from Share.';
+  /// Streams [c] to app storage on the phone, then publishes it to the public
+  /// Downloads collection (MediaStore on Android 10+).
+  Future<void> startDownload(Choice c) async {
+    final item = DlItem(c.filename, c.mime);
+    setState(() => items.insert(0, item));
+    final tmpDir = await getApplicationSupportDirectory();
+    final file = File('${tmpDir.path}/${DateTime.now().millisecondsSinceEpoch}_${c.filename}');
+    IOSink? sink;
+    try {
+      sink = file.openWrite();
+      int received = 0;
+      int? total;
+      Stream<List<int>> stream;
+      http.Client? client;
+      if (c.ytStream != null) {
+        total = c.ytStream!.size.totalBytes;
+        stream = yt.videos.streamsClient.get(c.ytStream!);
       } else {
-        batchInput.text = urls.join('\n');
-        status = 'Received ${urls.length} shared links in Batch links.';
+        client = http.Client();
+        final req = http.Request('GET', Uri.parse(c.url!));
+        req.headers.addAll(c.headers ?? {});
+        final resp = await client.send(req);
+        if (resp.statusCode >= 400) {
+          throw Exception('Server answered ${resp.statusCode}');
+        }
+        total = (resp.contentLength != null && resp.contentLength! > 0)
+            ? resp.contentLength
+            : null;
+        stream = resp.stream;
       }
-    });
-  }
-
-  /// Copies the finished download into the public Downloads collection (MediaStore
-  /// on Android 10+, the shared Downloads folder below that) so it is visible in
-  /// the Files app, and keeps a path so the user can open it from here.
-  Future<void> _publishToDownloads(DownloadTask task) async {
-    final mime = _mimeFor(task.filename);
-    String? publicPath;
-    try {
-      publicPath = await FileDownloader().moveToSharedStorage(
-        task,
-        SharedStorage.downloads,
-        mimeType: mime,
-      );
-    } catch (_) {
-      publicPath = null;
-    }
-    var internalPath = '';
-    try {
-      internalPath = await task.filePath();
-    } catch (_) {}
-    if (!mounted) return;
-    setState(() {
-      savedPath = publicPath ?? internalPath;
-      savedName = task.filename;
-      savedMime = mime;
-      savedInDownloads = publicPath != null;
-      status = publicPath != null
-          ? 'Saved to Downloads: ${task.filename}'
-          : 'Downloaded: ${task.filename} (could not copy it to Downloads)';
-    });
-  }
-
-  Future<void> _openSaved() async {
-    final path = savedPath;
-    if (path == null || path.isEmpty) return;
-    final opened = await FileDownloader()
-        .openFile(filePath: path, mimeType: savedMime);
-    if (!opened && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No app on this phone can open that file.')),
-      );
-    }
-  }
-
-  String _mimeFor(String filename) {
-    final ext = filename.contains('.')
-        ? filename.split('.').last.toLowerCase()
-        : '';
-    switch (ext) {
-      case 'mp4':
-        return 'video/mp4';
-      case 'm4v':
-        return 'video/x-m4v';
-      case 'webm':
-        return 'video/webm';
-      case 'mkv':
-        return 'video/x-matroska';
-      case 'mov':
-        return 'video/quicktime';
-      case 'm4a':
-        return 'audio/mp4';
-      case 'mp3':
-        return 'audio/mpeg';
-      case 'opus':
-        return 'audio/opus';
-      case 'ogg':
-        return 'audio/ogg';
-      case 'wav':
-        return 'audio/wav';
-      case 'jpg':
-      case 'jpeg':
-        return 'image/jpeg';
-      case 'png':
-        return 'image/png';
-      default:
-        return 'application/octet-stream';
-    }
-  }
-
-  Future<void> analyze() async {
-    final target = input.text.trim();
-    if (target.isEmpty) {
-      setState(() => status = 'Please enter a valid media URL.');
-      return;
-    }
-    setState(() {
-      busy = true;
-      media = null;
-      status = 'Analyzing link…';
-    });
-    try {
-      final r = await http
-          .post(
-            Uri.parse('$api/info'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'url': target}),
-          )
-          .timeout(const Duration(minutes: 2));
-      if (r.statusCode != 200) throw Exception(r.body);
-      final decoded = jsonDecode(r.body) as Map<String, dynamic>;
-      setState(() {
-        media = decoded;
-        selectedFormat = 'best';
-        status = 'Ready';
-      });
-    } catch (e) {
-      setState(() => status = 'Could not analyze: $e');
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> analyzeBatch() async {
-    final tokens = batchInput.text
-        .split(RegExp(r'\s+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
-
-    final seen = <String>{};
-    int invalidCount = 0;
-    int duplicateCount = 0;
-
-    for (final token in tokens) {
-      final uri = Uri.tryParse(token);
-      final isValid = uri != null &&
-          (uri.scheme == 'http' || uri.scheme == 'https') &&
-          uri.host.isNotEmpty;
-      if (!isValid) {
-        invalidCount++;
-        continue;
-      }
-      if (!seen.add(token)) {
-        duplicateCount++;
-      }
-    }
-
-    final urls = seen.toList();
-    if (urls.isEmpty) {
-      setState(() => status = 'Enter one valid http/https URL per line.');
-      return;
-    }
-    if (urls.length > 30) {
-      setState(() => status =
-          'Maximum 30 URLs per batch (found ${urls.length}). Please remove ${urls.length - 30} URL(s).');
-      return;
-    }
-
-    setState(() {
-      busy = true;
-      batchResults = [];
-      status = 'Analyzing ${urls.length} link(s)…';
-    });
-    try {
-      final r = await http
-          .post(
-            Uri.parse('$api/batch/info'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'urls': urls}),
-          )
-          .timeout(const Duration(minutes: 5));
-      if (r.statusCode != 200) throw Exception(r.body);
-      final data = jsonDecode(r.body) as Map<String, dynamic>;
-      final items = (data['items'] as List)
-          .map((e) => Map<String, dynamic>.from(e as Map))
-          .toList();
-      final good = items.where((x) => x['ok'] == true).length;
-      final notes = <String>[];
-      if (duplicateCount > 0) notes.add('$duplicateCount duplicate(s) removed');
-      if (invalidCount > 0) notes.add('$invalidCount invalid line(s) skipped');
-      final suffix = notes.isEmpty ? '' : ' (${notes.join(', ')})';
-      setState(() {
-        batchResults = items;
-        status =
-            'Batch analysis: $good/${urls.length} links succeeded$suffix. Select an item below to download.';
-      });
-    } catch (e) {
-      setState(() => status = 'Batch error: $e');
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  String sizeText(dynamic bytes) {
-    if (bytes == null) return 'Size unknown';
-    final n = (bytes as num).toDouble();
-    if (n < 1024) return '${n.toStringAsFixed(0)} B';
-    if (n < 1048576) return '${(n / 1024).toStringAsFixed(1)} KB';
-    return '${(n / 1048576).toStringAsFixed(1)} MB';
-  }
-
-  String _sanitizeExt(dynamic raw) {
-    final cleaned = (raw ?? '')
-        .toString()
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9]'), '');
-    return (cleaned.isNotEmpty && cleaned != 'unknown') ? cleaned : '';
-  }
-
-  String _resolveExtension() {
-    if (audioOnly) return 'm4a';
-    final formats = (media?['formats'] as List?) ?? const [];
-    if (selectedFormat != 'best') {
-      for (final f in formats) {
-        if (f['format_id'].toString() == selectedFormat) {
-          final ext = _sanitizeExt(f['ext']);
-          if (ext.isNotEmpty) return ext;
+      var lastUi = DateTime.now();
+      await for (final chunk in stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (DateTime.now().difference(lastUi).inMilliseconds > 300 && mounted) {
+          lastUi = DateTime.now();
+          setState(() {
+            item.progress = total != null && total > 0 ? received / total : null;
+            item.state = 'Downloading ${(received / 1048576).toStringAsFixed(1)} MB';
+          });
         }
       }
-    } else if (formats.length == 1) {
-      final ext = _sanitizeExt(formats.first['ext']);
-      if (ext.isNotEmpty) return ext;
-    } else if (formats.isNotEmpty) {
-      final exts = formats.map((f) => _sanitizeExt(f['ext'])).where((e) => e.isNotEmpty).toSet();
-      if (exts.length == 1) return exts.first;
-    }
-    return 'mp4';
-  }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      client?.close();
+      if (received == 0) throw Exception('Empty file');
+      if (mounted) setState(() => item.state = 'Saving to Downloads...');
 
-  List<Map<String, dynamic>> _uniqueFormats() {
-    final raw = (media?['formats'] as List?) ?? const [];
-    final seen = <String>{};
-    final result = <Map<String, dynamic>>[];
-    for (final item in raw) {
-      final f = Map<String, dynamic>.from(item as Map);
-      final id = f['format_id'].toString();
-      if (id == 'best' || !seen.add(id)) continue;
-      result.add(f);
-    }
-    return result;
-  }
-
-  Future<void> startDownload() async {
-    if (media == null || queueing) return;
-    setState(() => queueing = true);
-    final uri = Uri.parse('$api/download').replace(queryParameters: {
-      'url': input.text.trim(),
-      'format_id': selectedFormat,
-      'audio_only': audioOnly.toString(),
-    });
-    try {
-      final dir = await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
-      final title = (media!['title'] ?? 'media')
-          .toString()
-          .replaceAll(RegExp(r'[\\/:*?"<>|\r\n]'), '_')
-          .trim();
-      final safeBase = (title.isEmpty ? 'media' : title).substring(0, title.length.clamp(0, 90));
-      final ext = _resolveExtension();
-      final task = DownloadTask(
-        url: uri.toString(),
-        filename: '$safeBase.$ext',
-        directory: dir.path,
-        baseDirectory: BaseDirectory.root,
-        updates: Updates.statusAndProgress,
-        allowPause: true,
-        retries: 3,
-        displayName: title.isEmpty ? 'media' : title,
-      );
-      await FileDownloader().enqueue(task);
-      if (mounted) {
-        setState(() {
-          downloadProgress = 0;
-          status = 'Download queued in Android background downloader.';
-        });
-      }
+      // Rename to the clean filename inside app storage, then publish.
+      final clean = File('${tmpDir.path}/${c.filename}');
+      if (await clean.exists()) await clean.delete();
+      final ready = await file.rename(clean.path);
+      String? pub;
+      try {
+        pub = await FileDownloader().moveFileToSharedStorage(
+            ready.path, SharedStorage.downloads,
+            mimeType: c.mime);
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        item.done = true;
+        item.progress = 1;
+        item.path = pub ?? ready.path;
+        item.inDownloads = pub != null;
+        item.state = pub != null
+            ? 'Saved in Downloads'
+            : 'Saved inside the app (could not copy to Downloads)';
+      });
     } catch (e) {
-      if (mounted) setState(() => status = 'Queue error: $e');
-    } finally {
-      if (mounted) setState(() => queueing = false);
+      try {
+        await sink?.close();
+      } catch (_) {}
+      if (file.existsSync()) file.deleteSync();
+      if (!mounted) return;
+      setState(() {
+        item.failed = true;
+        item.progress = null;
+        item.state = 'Failed: $e';
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final uniqueFormats = _uniqueFormats();
-    final validIds = {'best', ...uniqueFormats.map((f) => f['format_id'].toString())};
-    final effectiveFormat = validIds.contains(selectedFormat) ? selectedFormat : 'best';
-
     return Scaffold(
-      appBar: AppBar(title: const Text('Nazel')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          TextField(
-            controller: input,
-            decoration: const InputDecoration(
-              labelText: 'Media URL',
-              hintText: 'https://…',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Semantics(
-            button: true,
-            label: 'Analyze media link',
-            child: FilledButton.icon(
-              onPressed: busy ? null : analyze,
-              icon: busy
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.search),
-              label: const Text('Analyze link'),
-            ),
-          ),
-          if (media != null) ...[
-            const SizedBox(height: 18),
-            Text(media!['title'] ?? 'Media', style: Theme.of(context).textTheme.titleLarge),
-            Text('Source: ${media!['extractor'] ?? 'Unknown'}'),
-            Semantics(
-              toggled: audioOnly,
-              label: 'Audio only toggle',
-              child: SwitchListTile(
-                title: const Text('Audio only'),
-                value: audioOnly,
-                onChanged: (v) => setState(() => audioOnly = v),
-              ),
-            ),
-            if (!audioOnly)
-              DropdownButtonFormField<String>(
-                value: effectiveFormat,
-                decoration: const InputDecoration(labelText: 'Quality / format'),
-                items: [
-                  const DropdownMenuItem(value: 'best', child: Text('Best available')),
-                  ...uniqueFormats.map((f) {
-                    return DropdownMenuItem<String>(
-                      value: f['format_id'].toString(),
-                      child: Text(
-                        '${f['resolution']} • ${f['ext']} • ${sizeText(f['filesize'])} • ${f['has_audio'] == true ? 'Audio' : 'Video'}',
-                        overflow: TextOverflow.ellipsis,
+      body: IndexedStack(index: tab, children: [
+        BrowserPage(yt: yt, onDownload: (c) {
+          startDownload(c);
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Downloading ${c.filename}')));
+        }),
+        DownloadsPage(items: items),
+      ]),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: (i) => setState(() => tab = i),
+        destinations: [
+          const NavigationDestination(icon: Icon(Icons.public), label: 'Browser'),
+          NavigationDestination(
+              icon: Badge(
+                  isLabelVisible: items.any((e) => !e.done && !e.failed),
+                  child: const Icon(Icons.download)),
+              label: 'Downloads'),
+        ],
+      ),
+    );
+  }
+}
+
+class DownloadsPage extends StatelessWidget {
+  const DownloadsPage({super.key, required this.items});
+  final List<DlItem> items;
+
+  Future<void> _open(BuildContext context, DlItem it) async {
+    if (it.path == null) return;
+    final ok = await FileDownloader().openFile(filePath: it.path, mimeType: it.mime);
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No app on this phone can open that file.')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Text('Downloads', style: Theme.of(context).textTheme.headlineSmall)),
+        Expanded(
+          child: items.isEmpty
+              ? const Center(child: Text('Nothing downloaded yet.\nOpen a site in Browser and tap the download button.', textAlign: TextAlign.center))
+              : ListView.builder(
+                  itemCount: items.length,
+                  itemBuilder: (context, i) {
+                    final it = items[i];
+                    return Card(
+                      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: ListTile(
+                        leading: Icon(
+                          it.failed
+                              ? Icons.error
+                              : it.done
+                                  ? Icons.check_circle
+                                  : Icons.downloading,
+                          color: it.failed
+                              ? Colors.red
+                              : it.done
+                                  ? Colors.green
+                                  : null,
+                        ),
+                        title: Text(it.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+                        subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text(it.state),
+                          if (!it.done && !it.failed)
+                            Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: LinearProgressIndicator(value: it.progress)),
+                        ]),
+                        trailing: it.done
+                            ? TextButton(onPressed: () => _open(context, it), child: const Text('Open'))
+                            : null,
+                        onTap: it.done ? () => _open(context, it) : null,
                       ),
                     );
-                  }),
-                ],
-                onChanged: (v) => setState(() => selectedFormat = v ?? 'best'),
-              ),
-            const SizedBox(height: 12),
-            Semantics(
-              button: true,
-              label: 'Download media in background',
-              child: FilledButton.icon(
-                onPressed: (busy || queueing) ? null : startDownload,
-                icon: const Icon(Icons.download),
-                label: const Text('Download in background'),
-              ),
-            ),
-          ],
-          if (downloadProgress != null) ...[
-            const SizedBox(height: 12),
-            LinearProgressIndicator(value: downloadProgress),
-          ],
-          if (savedPath != null && savedPath!.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Card(
-              child: ListTile(
-                leading: const Icon(Icons.check_circle, color: Colors.green),
-                title: Text(
-                  savedName ?? 'Downloaded file',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  },
                 ),
-                subtitle: Text(savedInDownloads
-                    ? 'Saved in your Downloads folder - tap to open'
-                    : 'Saved inside the app - tap to open'),
-                trailing: TextButton(
-                  onPressed: _openSaved,
-                  child: const Text('Open'),
-                ),
-                onTap: _openSaved,
+        ),
+      ]),
+    );
+  }
+}
+
+const _sites = <(String, String, IconData)>[
+  ('YouTube', 'https://m.youtube.com', Icons.smart_display),
+  ('TikTok', 'https://www.tiktok.com', Icons.music_video),
+  ('Facebook', 'https://m.facebook.com', Icons.facebook),
+  ('Instagram', 'https://www.instagram.com', Icons.photo_camera),
+  ('X', 'https://x.com', Icons.alternate_email),
+  ('Vimeo', 'https://vimeo.com', Icons.movie),
+  ('Dailymotion', 'https://www.dailymotion.com', Icons.play_circle),
+  ('Reddit', 'https://www.reddit.com', Icons.forum),
+];
+
+// Hosts whose page navigations are blocked (ads/trackers).
+const _blockedHosts = [
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'adservice.google.com',
+  'adnxs.com',
+  'taboola.com',
+  'outbrain.com',
+  'popads.net',
+  'propellerads.com',
+  'exoclick.com',
+  'adsterra.com',
+  'mgid.com',
+];
+
+const _js = r'''
+(function(){
+  if (window.__nz) return; window.__nz = 1;
+  function send(u,k){
+    try{
+      if(!u || u.indexOf('http') !== 0) return;
+      Nazel.postMessage(JSON.stringify({url:u,kind:k,title:document.title,page:location.href,cookie:document.cookie}));
+    }catch(e){}
+  }
+  function scan(){
+    document.querySelectorAll('video,audio').forEach(function(v){
+      send(v.currentSrc || v.src, v.tagName.toLowerCase());
+      v.querySelectorAll('source').forEach(function(s){ send(s.src, v.tagName.toLowerCase()); });
+    });
+    var og = document.querySelector('meta[property="og:video"],meta[property="og:video:url"]');
+    if (og) send(og.content, 'video');
+  }
+  setInterval(scan, 1500); scan();
+  var st = document.createElement('style');
+  st.textContent = 'ins.adsbygoogle,.adsbygoogle,[id^="google_ads"],[class*="ad-banner"],[class*="adslot"],ytd-ad-slot-renderer,.ytp-ad-module,.video-ads,ytm-promoted-sparkles-web-renderer,ytm-companion-slot{display:none !important}';
+  (document.head || document.documentElement).appendChild(st);
+})();
+''';
+
+class BrowserPage extends StatefulWidget {
+  const BrowserPage({super.key, required this.yt, required this.onDownload});
+  final YoutubeExplode yt;
+  final void Function(Choice) onDownload;
+  @override
+  State<BrowserPage> createState() => _BrowserPageState();
+}
+
+class _BrowserPageState extends State<BrowserPage> {
+  late final WebViewController web;
+  final urlCtl = TextEditingController();
+  bool showHome = true;
+  bool canBack = false;
+  int progress = 100;
+  String currentUrl = '';
+  String ua = '';
+  final detected = <String, Map<String, dynamic>>{};
+
+  bool get isYoutube {
+    final u = Uri.tryParse(currentUrl);
+    if (u == null) return false;
+    final h = u.host;
+    return (h.endsWith('youtube.com') &&
+            (u.path.startsWith('/watch') || u.path.startsWith('/shorts/'))) ||
+        h == 'youtu.be';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    web = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..addJavaScriptChannel('Nazel', onMessageReceived: _onMedia)
+      ..setNavigationDelegate(NavigationDelegate(
+        onNavigationRequest: (req) {
+          final h = Uri.tryParse(req.url)?.host ?? '';
+          if (_blockedHosts.any((b) => h == b || h.endsWith('.$b'))) {
+            return NavigationDecision.prevent;
+          }
+          if (!req.url.startsWith('http')) return NavigationDecision.prevent;
+          return NavigationDecision.navigate;
+        },
+        onPageStarted: (u) => setState(() {
+          currentUrl = u;
+          urlCtl.text = u;
+          detected.clear();
+        }),
+        onProgress: (p) => setState(() => progress = p),
+        onPageFinished: (u) async {
+          currentUrl = u;
+          await web.runJavaScript(_js);
+          final b = await web.canGoBack();
+          if (mounted) setState(() => canBack = b);
+        },
+        onUrlChange: (c) {
+          if (c.url != null && mounted) {
+            setState(() {
+              currentUrl = c.url!;
+              urlCtl.text = c.url!;
+            });
+          }
+        },
+      ));
+    web.runJavaScriptReturningResult('navigator.userAgent').then((v) {
+      ua = v.toString().replaceAll('"', '');
+    }, onError: (_) {});
+  }
+
+  void _onMedia(JavaScriptMessage m) {
+    try {
+      final d = jsonDecode(m.message) as Map<String, dynamic>;
+      final u = d['url'] as String;
+      if (u.contains('.m3u8') || u.contains('.mpd')) return; // streaming playlists unsupported
+      if (u.contains('googlevideo.com') && isYoutube) return; // handled by YouTube path
+      if (!detected.containsKey(u) && mounted) {
+        setState(() => detected[u] = d);
+      }
+    } catch (_) {}
+  }
+
+  void go(String text) {
+    var t = text.trim();
+    if (t.isEmpty) return;
+    Uri uri;
+    if (t.contains(' ') || !t.contains('.')) {
+      uri = Uri.https('www.google.com', '/search', {'q': t});
+    } else {
+      uri = Uri.parse(t.startsWith('http') ? t : 'https://$t');
+    }
+    setState(() => showHome = false);
+    web.loadRequest(uri);
+  }
+
+  String _ext(String url, String kind) {
+    final path = Uri.tryParse(url)?.path.toLowerCase() ?? '';
+    final m = RegExp(r'\.(mp4|webm|mkv|mov|m4v|m4a|mp3|ogg|opus|wav)$').firstMatch(path);
+    if (m != null) return m.group(1)!;
+    return kind == 'audio' ? 'm4a' : 'mp4';
+  }
+
+  Future<void> _showDownloads() async {
+    final choices = <Choice>[];
+    String? error;
+    if (isYoutube) {
+      showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const Center(child: CircularProgressIndicator()));
+      try {
+        final video = await widget.yt.videos.get(currentUrl);
+        final man = await widget.yt.videos.streamsClient.getManifest(video.id);
+        final base = safeName(video.title);
+        final muxed = man.muxed.toList()
+          ..sort((a, b) => b.videoResolution.height.compareTo(a.videoResolution.height));
+        for (final s in muxed) {
+          choices.add(Choice(
+              'Video ${s.videoQuality.name} (${s.container.name}) - ${(s.size.totalBytes / 1048576).toStringAsFixed(1)} MB',
+              '$base ${s.videoResolution.height}p.${s.container.name}',
+              mimeFor('x.${s.container.name}'),
+              ytStream: s));
+        }
+        final audio = man.audioOnly.toList()
+          ..sort((a, b) => b.bitrate.compareTo(a.bitrate));
+        if (audio.isNotEmpty) {
+          final s = audio.first;
+          choices.add(Choice(
+              'Audio only (${s.container.name}) - ${(s.size.totalBytes / 1048576).toStringAsFixed(1)} MB',
+              '$base.${s.container.name == 'mp4' ? 'm4a' : s.container.name}',
+              mimeFor('x.${s.container.name == 'mp4' ? 'm4a' : s.container.name}'),
+              ytStream: s));
+        }
+        if (choices.isEmpty) error = 'YouTube returned no downloadable streams for this video.';
+      } catch (e) {
+        error = 'Could not read this YouTube video: $e';
+      }
+      if (mounted) Navigator.of(context).pop();
+    } else {
+      var n = 1;
+      for (final d in detected.values) {
+        final u = d['url'] as String;
+        final kind = d['kind'] as String;
+        final ext = _ext(u, kind);
+        final title = safeName((d['title'] as String?) ?? 'media');
+        final headers = <String, String>{
+          if (ua.isNotEmpty) 'User-Agent': ua,
+          'Referer': (d['page'] as String?) ?? currentUrl,
+          if ((d['cookie'] as String?)?.isNotEmpty ?? false) 'Cookie': d['cookie'] as String,
+        };
+        choices.add(Choice(
+            '${kind == 'audio' ? 'Audio' : 'Video'} $n - ${Uri.parse(u).host}',
+            '$title${detected.length > 1 ? ' $n' : ''}.$ext',
+            mimeFor('x.$ext'),
+            url: u,
+            headers: headers));
+        n++;
+      }
+      if (choices.isEmpty) {
+        error = 'No downloadable media found on this page yet. Start playing the video, then tap again.';
+      }
+    }
+    if (!mounted) return;
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          const Padding(
+              padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text('Choose what to download',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600))),
+          for (final c in choices)
+            ListTile(
+              leading: const Icon(Icons.download),
+              title: Text(c.label),
+              subtitle: Text(c.filename, maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () {
+                Navigator.pop(ctx);
+                widget.onDownload(c);
+              },
+            ),
+        ]),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = isYoutube ? 1 : detected.length;
+    return PopScope(
+      canPop: !(canBack && !showHome),
+      onPopInvokedWithResult: (didPop, _) async {
+        if (!didPop && await web.canGoBack()) web.goBack();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          titleSpacing: 8,
+          title: TextField(
+            controller: urlCtl,
+            keyboardType: TextInputType.url,
+            textInputAction: TextInputAction.go,
+            onSubmitted: go,
+            decoration: InputDecoration(
+              hintText: 'Search or type a link',
+              isDense: true,
+              filled: true,
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none),
+              prefixIcon: const Icon(Icons.search),
+            ),
+          ),
+          actions: [
+            IconButton(
+                icon: const Icon(Icons.home),
+                onPressed: () => setState(() => showHome = true)),
+            IconButton(
+                icon: const Icon(Icons.refresh),
+                onPressed: showHome ? null : () => web.reload()),
+          ],
+          bottom: (!showHome && progress < 100)
+              ? PreferredSize(
+                  preferredSize: const Size.fromHeight(2),
+                  child: LinearProgressIndicator(value: progress / 100))
+              : null,
+        ),
+        body: Stack(children: [
+          Offstage(offstage: showHome, child: WebViewWidget(controller: web)),
+          if (showHome)
+            GridView.count(
+              crossAxisCount: 4,
+              padding: const EdgeInsets.all(16),
+              children: [
+                for (final s in _sites)
+                  InkWell(
+                    onTap: () => go(s.$2),
+                    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      CircleAvatar(radius: 26, child: Icon(s.$3)),
+                      const SizedBox(height: 6),
+                      Text(s.$1, style: const TextStyle(fontSize: 12)),
+                    ]),
+                  ),
+              ],
+            ),
+        ]),
+        floatingActionButton: showHome
+            ? null
+            : FloatingActionButton.extended(
+                onPressed: _showDownloads,
+                icon: Badge(
+                    isLabelVisible: count > 0,
+                    label: Text('$count'),
+                    child: const Icon(Icons.download)),
+                label: const Text('Download'),
               ),
-            ),
-          ],
-          const Divider(height: 32),
-          Text('Batch links', style: Theme.of(context).textTheme.titleMedium),
-          TextField(
-            controller: batchInput,
-            maxLines: 4,
-            decoration: const InputDecoration(
-              hintText: 'Paste multiple URLs, one per line',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Semantics(
-            button: true,
-            label: 'Analyze batch links',
-            child: OutlinedButton.icon(
-              onPressed: busy ? null : analyzeBatch,
-              icon: const Icon(Icons.playlist_add),
-              label: const Text('Analyze batch'),
-            ),
-          ),
-          if (batchResults.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            ...batchResults.map((item) {
-              final ok = item['ok'] == true;
-              final data = ok ? Map<String, dynamic>.from(item['data'] as Map) : null;
-              final title = ok ? (data!['title'] ?? item['url']).toString() : item['url'].toString();
-              final subtitle = ok
-                  ? '${data!['extractor'] ?? 'Media'} • ${(data['formats'] as List?)?.length ?? 0} format(s)'
-                  : 'Error: ${item['error'] ?? 'Failed'}';
-              return ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(ok ? Icons.check_circle : Icons.error, color: ok ? Colors.green : Colors.red),
-                title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
-                trailing: ok
-                    ? TextButton(
-                        onPressed: () {
-                          setState(() {
-                            input.text = item['url'].toString();
-                            media = data;
-                            selectedFormat = 'best';
-                            status = 'Loaded "$title" from batch.';
-                          });
-                        },
-                        child: const Text('Select'),
-                      )
-                    : null,
-              );
-            }),
-          ],
-          const SizedBox(height: 18),
-          Text(status),
-          const SizedBox(height: 10),
-          const Text(
-            'Resume and segmented downloading depend on the source server and are not guaranteed in this MVP.',
-            style: TextStyle(fontSize: 12, color: Colors.grey),
-          ),
-        ],
       ),
     );
   }
