@@ -1,0 +1,18 @@
+# Render Blueprint — Media Downloader MVP backend
+# Apply from the dashboard: New + -> Blueprint -> pick this repo.
+services:
+  - type: web
+    name: media-downloader-mvp
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    autoDeployTrigger: commit
+    envVars:
+      - key: MAX_DOWNLOAD_SIZE_MB
+        value: "1024"
+      # RATE_LIMIT_MAX / RATE_LIMIT_WINDOW are left unset on purpose:
+      # the app defaults (60 requests per 60s) apply.

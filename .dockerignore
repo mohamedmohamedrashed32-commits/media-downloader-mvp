@@ -1,0 +1,10 @@
+# Keep the build context small; the image only needs backend/.
+.git
+.gitignore
+mobile
+README.md
+DEPLOY.md
+render.yaml
+**/__pycache__
+**/*.pyc
+.venv
