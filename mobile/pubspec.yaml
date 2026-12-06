@@ -1,0 +1,19 @@
+name: media_downloader
+description: Android media downloader MVP
+publish_to: none
+version: 0.2.0+2
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  receive_sharing_intent: ^1.8.1
+  background_downloader: ^8.7.0
+  path_provider: ^2.1.4
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+flutter:
+  uses-material-design: true

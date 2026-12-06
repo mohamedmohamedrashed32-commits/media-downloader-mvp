@@ -1,0 +1,4 @@
+# System dependency required for audio extraction & merging: ffmpeg and ffprobe
+fastapi>=0.115
+uvicorn[standard]>=0.30
+yt-dlp>=2025.1.15
