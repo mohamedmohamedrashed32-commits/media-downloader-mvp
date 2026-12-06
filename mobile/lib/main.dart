@@ -54,6 +54,12 @@ class _HomePageState extends State<HomePage> {
   bool queueing = false;
   double? downloadProgress;
 
+  // Set when a finished download has been published where the user can find it.
+  String? savedPath;
+  String? savedName;
+  String? savedMime;
+  bool savedInDownloads = false;
+
   @override
   void initState() {
     super.initState();
@@ -72,6 +78,7 @@ class _HomePageState extends State<HomePage> {
           downloadProgress = update.progress >= 0 ? update.progress : null;
         });
       } else if (update is TaskStatusUpdate) {
+        var justCompleted = false;
         setState(() {
           switch (update.status) {
             case TaskStatus.enqueued:
@@ -84,6 +91,7 @@ class _HomePageState extends State<HomePage> {
             case TaskStatus.complete:
               downloadProgress = 1.0;
               status = 'Download complete: ${update.task.filename}';
+              justCompleted = true;
               break;
             case TaskStatus.failed:
               downloadProgress = null;
@@ -100,6 +108,9 @@ class _HomePageState extends State<HomePage> {
               break;
           }
         });
+        if (justCompleted && update.task is DownloadTask) {
+          unawaited(_publishToDownloads(update.task as DownloadTask));
+        }
       }
     });
   }
@@ -146,6 +157,84 @@ class _HomePageState extends State<HomePage> {
         status = 'Received ${urls.length} shared links in Batch links.';
       }
     });
+  }
+
+  /// Copies the finished download into the public Downloads collection (MediaStore
+  /// on Android 10+, the shared Downloads folder below that) so it is visible in
+  /// the Files app, and keeps a path so the user can open it from here.
+  Future<void> _publishToDownloads(DownloadTask task) async {
+    final mime = _mimeFor(task.filename);
+    String? publicPath;
+    try {
+      publicPath = await FileDownloader().moveToSharedStorage(
+        task,
+        SharedStorage.downloads,
+        mimeType: mime,
+      );
+    } catch (_) {
+      publicPath = null;
+    }
+    var internalPath = '';
+    try {
+      internalPath = await task.filePath();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      savedPath = publicPath ?? internalPath;
+      savedName = task.filename;
+      savedMime = mime;
+      savedInDownloads = publicPath != null;
+      status = publicPath != null
+          ? 'Saved to Downloads: ${task.filename}'
+          : 'Downloaded: ${task.filename} (could not copy it to Downloads)';
+    });
+  }
+
+  Future<void> _openSaved() async {
+    final path = savedPath;
+    if (path == null || path.isEmpty) return;
+    final opened = await FileDownloader()
+        .openFile(filePath: path, mimeType: savedMime);
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No app on this phone can open that file.')),
+      );
+    }
+  }
+
+  String _mimeFor(String filename) {
+    final ext = filename.contains('.')
+        ? filename.split('.').last.toLowerCase()
+        : '';
+    switch (ext) {
+      case 'mp4':
+        return 'video/mp4';
+      case 'm4v':
+        return 'video/x-m4v';
+      case 'webm':
+        return 'video/webm';
+      case 'mkv':
+        return 'video/x-matroska';
+      case 'mov':
+        return 'video/quicktime';
+      case 'm4a':
+        return 'audio/mp4';
+      case 'mp3':
+        return 'audio/mpeg';
+      case 'opus':
+        return 'audio/opus';
+      case 'ogg':
+        return 'audio/ogg';
+      case 'wav':
+        return 'audio/wav';
+      case 'jpg':
+      case 'jpeg':
+        return 'image/jpeg';
+      case 'png':
+        return 'image/png';
+      default:
+        return 'application/octet-stream';
+    }
   }
 
   Future<void> analyze() async {
@@ -348,7 +437,7 @@ class _HomePageState extends State<HomePage> {
     final effectiveFormat = validIds.contains(selectedFormat) ? selectedFormat : 'best';
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Media Downloader')),
+      appBar: AppBar(title: const Text('Nazel')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -421,6 +510,27 @@ class _HomePageState extends State<HomePage> {
           if (downloadProgress != null) ...[
             const SizedBox(height: 12),
             LinearProgressIndicator(value: downloadProgress),
+          ],
+          if (savedPath != null && savedPath!.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.check_circle, color: Colors.green),
+                title: Text(
+                  savedName ?? 'Downloaded file',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(savedInDownloads
+                    ? 'Saved in your Downloads folder - tap to open'
+                    : 'Saved inside the app - tap to open'),
+                trailing: TextButton(
+                  onPressed: _openSaved,
+                  child: const Text('Open'),
+                ),
+                onTap: _openSaved,
+              ),
+            ),
           ],
           const Divider(height: 32),
           Text('Batch links', style: Theme.of(context).textTheme.titleMedium),
