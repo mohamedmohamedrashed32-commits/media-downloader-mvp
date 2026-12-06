@@ -191,6 +191,14 @@ def _resolution_label(f: dict, video: bool, audio: bool) -> str:
     return "Video & Audio"
 
 
+# YouTube client override (no cookies). Set YT_PLAYER_CLIENTS="" to disable.
+_YT_CLIENTS = os.environ.get("YT_PLAYER_CLIENTS", "android_vr,tv_simply,tv,ios,android")
+YT_EXTRACTOR_ARGS = (
+    {"youtube": {"player_client": [c.strip() for c in _YT_CLIENTS.split(",") if c.strip()]}}
+    if _YT_CLIENTS.strip() else {}
+)
+
+
 def extract_info(url: str) -> dict:
     safe_url = resolve_safe_url(url)
     try:
@@ -200,6 +208,7 @@ def extract_info(url: str) -> dict:
             "skip_download": True,
             "noplaylist": True,
             "socket_timeout": 30,
+            "extractor_args": YT_EXTRACTOR_ARGS,
         }) as ydl:
             info = ydl.extract_info(safe_url, download=False)
     except HTTPException:
@@ -278,6 +287,7 @@ def _download_to_tmpdir(url: str, format_id: str, audio_only: bool, tmpdir: str)
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": 30,
+            "extractor_args": YT_EXTRACTOR_ARGS,
             "max_filesize": MAX_DOWNLOAD_SIZE_BYTES,
             "format": fmt,
             "outtmpl": outtmpl,
@@ -294,6 +304,7 @@ def _download_to_tmpdir(url: str, format_id: str, audio_only: bool, tmpdir: str)
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": 30,
+            "extractor_args": YT_EXTRACTOR_ARGS,
             "max_filesize": MAX_DOWNLOAD_SIZE_BYTES,
             "format": fmt,
             "outtmpl": outtmpl,
