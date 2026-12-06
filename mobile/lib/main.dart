@@ -4,10 +4,40 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+
+const _cookieChannel = MethodChannel('nazel/cookies');
+
+Future<String> webviewCookies(String url) async {
+  try {
+    return (await _cookieChannel.invokeMethod<String>('getCookie', {'url': url})) ?? '';
+  } catch (_) {
+    return '';
+  }
+}
+
+String siteName(String url) {
+  final h = Uri.tryParse(url)?.host ?? '';
+  for (final k in ['tiktok', 'instagram', 'facebook', 'twitter', 'x.com', 'vimeo', 'dailymotion', 'reddit']) {
+    if (h.contains(k)) return k == 'x.com' ? 'X' : k[0].toUpperCase() + k.substring(1);
+  }
+  return h.isEmpty ? 'الموقع' : h;
+}
+
+String arabicError(String site, Object e) {
+  final m = e.toString();
+  final code = RegExp(r'HTTP (\d{3})').firstMatch(m)?.group(1);
+  if (code == '403') return 'فشل التنزيل من $site: السيرفر رفض الطلب (403). شغّل الفيديو في المتصفح لحظة وجرب تاني.';
+  if (code == '404' || code == '410') return 'فشل التنزيل من $site: رابط الفيديو انتهت صلاحيته ($code). حدّث الصفحة وجرب تاني.';
+  if (code != null) return 'فشل التنزيل من $site: السيرفر رد بخطأ $code.';
+  if (m.contains('SocketException') || m.contains('Failed host lookup')) return 'فشل التنزيل من $site: مفيش اتصال بالإنترنت.';
+  if (m.contains('Empty file')) return 'فشل التنزيل من $site: الملف رجع فاضي.';
+  return 'فشل التنزيل من $site: $m';
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -45,13 +75,14 @@ class DlItem {
 /// A downloadable thing: a direct URL or a YouTube stream.
 class Choice {
   Choice(this.label, this.filename, this.mime,
-      {this.url, this.ytStream, this.headers});
+      {this.url, this.ytStream, this.headers, this.site = ''});
   final String label;
   final String filename;
   final String mime;
   final String? url;
   final StreamInfo? ytStream;
   final Map<String, String>? headers;
+  final String site;
 }
 
 String mimeFor(String filename) {
@@ -117,10 +148,22 @@ class _ShellState extends State<Shell> {
       } else {
         client = http.Client();
         final req = http.Request('GET', Uri.parse(c.url!));
-        req.headers.addAll(c.headers ?? {});
+        final hdrs = Map<String, String>.from(c.headers ?? {});
+        // Merge the page's readable cookies with the WebView cookie jar
+        // (which also holds HttpOnly cookies the CDN checks).
+        final jar = await webviewCookies(c.url!);
+        final merged = <String, String>{};
+        for (final part in [hdrs['Cookie'] ?? '', jar].join(';').split(';')) {
+          final i = part.indexOf('=');
+          if (i > 0) merged[part.substring(0, i).trim()] = part.substring(i + 1).trim();
+        }
+        if (merged.isNotEmpty) {
+          hdrs['Cookie'] = merged.entries.map((e) => '${e.key}=${e.value}').join('; ');
+        }
+        req.headers.addAll(hdrs);
         final resp = await client.send(req);
         if (resp.statusCode >= 400) {
-          throw Exception('Server answered ${resp.statusCode}');
+          throw Exception('HTTP ${resp.statusCode}');
         }
         total = (resp.contentLength != null && resp.contentLength! > 0)
             ? resp.contentLength
@@ -175,7 +218,7 @@ class _ShellState extends State<Shell> {
       setState(() {
         item.failed = true;
         item.progress = null;
-        item.state = 'Failed: $e';
+        item.state = arabicError(c.site, e);
       });
     }
   }
@@ -315,7 +358,26 @@ const _js = r'''
     var og = document.querySelector('meta[property="og:video"],meta[property="og:video:url"]');
     if (og) send(og.content, 'video');
   }
-  setInterval(scan, 1500); scan();
+  function jsonScan(){
+    try{
+      var el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      if(!el) return;
+      var d = JSON.parse(el.textContent);
+      var seen = {};
+      (function walk(o){
+        if(!o || typeof o !== 'object') return;
+        if(Array.isArray(o)){ o.forEach(walk); return; }
+        for(var k in o){
+          var v = o[k];
+          if((k === 'playAddr' || k === 'downloadAddr') && typeof v === 'string' && v.indexOf('http') === 0 && !seen[v]){
+            seen[v] = 1;
+            try{ Nazel.postMessage(JSON.stringify({url:v,kind:'video',json:true,title:document.title,page:location.href,cookie:document.cookie})); }catch(e){}
+          } else walk(v);
+        }
+      })(d);
+    }catch(e){}
+  }
+  setInterval(function(){ scan(); jsonScan(); }, 1500); scan(); jsonScan();
   var st = document.createElement('style');
   st.textContent = 'ins.adsbygoogle,.adsbygoogle,[id^="google_ads"],[class*="ad-banner"],[class*="adslot"],ytd-ad-slot-renderer,.ytp-ad-module,.video-ads,ytm-promoted-sparkles-web-renderer,ytm-companion-slot{display:none !important}';
   (document.head || document.documentElement).appendChild(st);
@@ -460,7 +522,10 @@ class _BrowserPageState extends State<BrowserPage> {
       if (mounted) Navigator.of(context).pop();
     } else {
       var n = 1;
-      for (final d in detected.values) {
+      final all = detected.values.toList();
+      final jsonOnes = all.where((d) => d['json'] == true).toList();
+      final usable = jsonOnes.isNotEmpty ? jsonOnes : all;
+      for (final d in usable) {
         final u = d['url'] as String;
         final kind = d['kind'] as String;
         final ext = _ext(u, kind);
@@ -472,9 +537,10 @@ class _BrowserPageState extends State<BrowserPage> {
         };
         choices.add(Choice(
             '${kind == 'audio' ? 'Audio' : 'Video'} $n - ${Uri.parse(u).host}',
-            '$title${detected.length > 1 ? ' $n' : ''}.$ext',
+            '$title${usable.length > 1 ? ' $n' : ''}.$ext',
             mimeFor('x.$ext'),
             url: u,
+            site: siteName(currentUrl),
             headers: headers));
         n++;
       }
