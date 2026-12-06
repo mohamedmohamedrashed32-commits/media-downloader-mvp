@@ -192,7 +192,7 @@ def _resolution_label(f: dict, video: bool, audio: bool) -> str:
 
 
 # YouTube client override (no cookies). Set YT_PLAYER_CLIENTS="" to disable.
-_YT_CLIENTS = os.environ.get("YT_PLAYER_CLIENTS", "android_vr,tv_simply,tv,ios,android")
+_YT_CLIENTS = os.environ.get("YT_PLAYER_CLIENTS", "mweb,web_embedded,web_safari,tv_embedded")
 YT_EXTRACTOR_ARGS = (
     {"youtube": {"player_client": [c.strip() for c in _YT_CLIENTS.split(",") if c.strip()]}}
     if _YT_CLIENTS.strip() else {}
