@@ -29,7 +29,7 @@ String siteName(String url) {
 }
 
 String arabicError(String site, Object e) {
-  final m = e.toString();
+  final m = e.toString().replaceAll(RegExp(r'https?://\S+'), '<link>');
   final code = RegExp(r'HTTP (\d{3})').firstMatch(m)?.group(1);
   if (code == '403') return 'فشل التنزيل من $site: السيرفر رفض الطلب (403). شغّل الفيديو في المتصفح لحظة وجرب تاني.';
   if (code == '404' || code == '410') return 'فشل التنزيل من $site: رابط الفيديو انتهت صلاحيته ($code). حدّث الصفحة وجرب تاني.';
@@ -151,6 +151,14 @@ class _ShellState extends State<Shell> {
         final hdrs = Map<String, String>.from(c.headers ?? {});
         // Merge the page's readable cookies with the WebView cookie jar
         // (which also holds HttpOnly cookies the CDN checks).
+        // The page's own readable cookies go only to the page's host or its
+        // subdomains; every other host gets just the scoped WebView jar.
+        final pageHost = (Uri.tryParse(hdrs['Referer'] ?? '')?.host ?? '')
+            .replaceFirst(RegExp(r'^(www|m)\.'), '');
+        final mediaHost = Uri.parse(c.url!).host;
+        final sameSite = pageHost.isNotEmpty &&
+            (mediaHost == pageHost || mediaHost.endsWith('.$pageHost'));
+        if (!sameSite) hdrs.remove('Cookie');
         final jar = await webviewCookies(c.url!);
         final merged = <String, String>{};
         for (final part in [hdrs['Cookie'] ?? '', jar].join(';').split(';')) {
